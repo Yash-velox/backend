@@ -53,15 +53,21 @@ def _cdn_lookup_from_linked(linked_images: list | None) -> dict[str, str]:
         cdn = iv.get("shopifyCdnUrl") or iv.get("shopify_cdn_url")
         if not cdn:
             continue
-        for key in (
+        is_original = bool(iv.get("isOriginal") or iv.get("is_original")) or str(
+            iv.get("versionType") or iv.get("version_type") or ""
+        ).upper() == "ORIGINAL"
+        keys = [
             iv.get("shopifyFileGid"),
             iv.get("shopify_file_gid"),
             iv.get("shopifyMediaGid"),
             iv.get("shopify_media_gid"),
-            iv.get("sourceMediaGid"),
-            iv.get("source_media_gid"),
-        ):
-            if key:
+        ]
+        # A generated file's source id is a different historical image.
+        # Mapping it would show the generated CDN on the original snapshot.
+        if is_original:
+            keys.extend((iv.get("sourceMediaGid"), iv.get("source_media_gid")))
+        for key in keys:
+            if key and str(key) not in out:
                 out[str(key)] = str(cdn)
     return out
 

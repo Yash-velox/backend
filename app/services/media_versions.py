@@ -326,7 +326,7 @@ class MediaVersionsService:
         pre_publish_snapshot: dict[str, Any] | None,
         final_snapshot: dict[str, Any],
     ) -> ProductMediaVersion | None:
-        """Create ORIGINAL (if needed) + PUBLISHED versions after verified publish."""
+        """Create an immutable pre-publish snapshot when it is new, then the PUBLISHED version."""
         product_id = batch_product.product_id
         if not product_id:
             product = (
@@ -348,17 +348,11 @@ class MediaVersionsService:
         else:
             product = self.get_product(product_id)
 
-        existing_count = (
-            self.db.query(func.count(ProductMediaVersion.id))
-            .filter(
-                ProductMediaVersion.shop_id == self.shop.id,
-                ProductMediaVersion.product_id == product.id,
-            )
-            .scalar()
-            or 0
-        )
-
-        if existing_count == 0 and pre_publish_snapshot:
+        # Keep every distinct pre-publish gallery, including later replacements.
+        # The first publish still becomes Version 1 (ORIGINAL). A later publish
+        # must not skip the live source just because a version already exists,
+        # and must not rewrite that earlier version's media ids.
+        if pre_publish_snapshot and not self._snapshot_already_recorded(product, pre_publish_snapshot):
             self.create_version(
                 product=product,
                 snapshot=pre_publish_snapshot,
@@ -383,6 +377,21 @@ class MediaVersionsService:
             skip_duplicate_hash=False,
         )
         return published
+
+    def _snapshot_already_recorded(self, product: Product, snapshot: dict[str, Any]) -> bool:
+        items = _normalize_items(snapshot)
+        items["product_gid"] = items.get("product_gid") or product.shopify_product_gid
+        digest = snapshot_hash(items)
+        found = (
+            self.db.query(ProductMediaVersion.id)
+            .filter(
+                ProductMediaVersion.shop_id == self.shop.id,
+                ProductMediaVersion.product_id == product.id,
+                ProductMediaVersion.snapshot_hash == digest,
+            )
+            .first()
+        )
+        return found is not None
 
     def search_products_with_versions(
         self,

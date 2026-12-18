@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from app.core.shop_resolver import create_shopify_graphql_client
 from app.models import (
     Product,
+    ProductMedia,
     ProductMediaVersion,
     ProductRollbackOperation,
     RollbackStatus,
@@ -372,7 +373,12 @@ def _enrich_media_cdn_from_file_nodes(
     media: list[dict[str, Any]],
     by_id: dict[str, dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Copy CDN URLs from Shopify Files nodes onto snapshot media rows."""
+    """Copy CDN URLs from Shopify Files nodes onto an in-memory snapshot copy.
+
+    Historical ``items_json`` is immutable. Callers must not write the result
+    back onto a stored version. ``?v=`` query changes are ignored so a refresh
+    of the same file path is not treated as a different image.
+    """
     enriched: list[dict[str, Any]] = []
     changed = False
     for m in media:
@@ -383,11 +389,15 @@ def _enrich_media_cdn_from_file_nodes(
         node = by_id.get(key or "") or {}
         image_node = node.get("image") or {}
         live_cdn = image_node.get("url")
-        if live_cdn and row.get("cdn_url") != live_cdn:
+        stored_cdn = row.get("cdn_url")
+        same_file = _cdn_identity(live_cdn) is not None and _cdn_identity(live_cdn) == _cdn_identity(stored_cdn)
+        if live_cdn and stored_cdn != live_cdn and not same_file:
+            logger.warning(
+                "Historical snapshot CDN differs from live Shopify file; keeping stored URL | gid=%s",
+                key,
+            )
+        elif live_cdn and not stored_cdn:
             row["cdn_url"] = live_cdn
-            changed = True
-        if not row.get("file_gid") and key:
-            row["file_gid"] = key
             changed = True
         enriched.append(row)
     return enriched, changed
@@ -663,14 +673,7 @@ class ProductRollbackService:
                 self.db.flush()
             return {"eligible": False, "reason": reason, "warnings": warnings}
 
-        # Enrich snapshot CDN URLs from live Shopify Files (preview + conflict identity).
-        items = dict(target.items_json or {})
-        enriched_media, changed = _enrich_media_cdn_from_file_nodes(media, by_id)
-        if changed:
-            items["media"] = enriched_media
-            target.items_json = items
-            self.db.flush()
-
+        # Eligibility may read live file status. It must not rewrite the stored snapshot.
         if not target.rollback_eligible:
             self.versions.mark_eligible(target)
         if commit:
@@ -710,10 +713,16 @@ class ProductRollbackService:
                 raise RollbackError("VERSION_FILE_MISSING", eligibility.get("reason") or "Target files unavailable")
 
             target_snap = target.items_json or {}
-            target_file_gids = [
-                m.get("file_gid") or m.get("media_gid") for m in (target_snap.get("media") or [])
-            ]
-            target_file_gids = [g for g in target_file_gids if g]
+            target_file_gids = _snapshot_file_gids(target_snap)
+            logger.info(
+                "Rollback using target snapshot | op=%s product=%s target_version=%s "
+                "version_number=%s file_gids=%s",
+                op.id,
+                op.shopify_product_gid,
+                target.id,
+                target.version_number,
+                target_file_gids,
+            )
 
             self._set_stage(op, "CHECKING_CONFLICT")
             live_raw = self.client.get_product_media_snapshot(op.shopify_product_gid)
@@ -724,9 +733,9 @@ class ProductRollbackService:
             op.pre_rollback_snapshot_json = live
             self.db.flush()
 
-            # Enrich active CDN from Files so rematerialized MediaImage GIDs can match by path.
-            active_snap = dict(active.items_json or {})
-            active_media = [m for m in (active_snap.get("media") or []) if isinstance(m, dict)]
+            # Compare against an in-memory copy. Do not persist CDN refreshes onto history.
+            active_for_compare = dict(active.items_json or {})
+            active_media = [m for m in (active_for_compare.get("media") or []) if isinstance(m, dict)]
             active_file_gids = [
                 m.get("file_gid") or m.get("media_gid") for m in active_media if (m.get("file_gid") or m.get("media_gid"))
             ]
@@ -738,17 +747,15 @@ class ProductRollbackService:
                         active_media, active_by_id
                     )
                     if active_changed:
-                        active_snap["media"] = enriched_active
-                        active.items_json = active_snap
-                        self.db.flush()
+                        active_for_compare["media"] = enriched_active
                 except ShopifyGraphQLError:
                     logger.warning(
-                        "Could not enrich active version CDN before conflict check | product=%s",
+                        "Could not read active version CDN before conflict check | product=%s",
                         op.shopify_product_gid,
                         exc_info=True,
                     )
 
-            conflict = _compare_by_files(active.items_json or {}, live)
+            conflict = _compare_by_files(active_for_compare, live)
             if conflict.get("hasConflict"):
                 details = dict(conflict)
                 if op.force_despite_conflict:
@@ -769,10 +776,10 @@ class ProductRollbackService:
                         conflict=details,
                     )
 
-            current_file_gids = [
-                m.get("file_gid") or m.get("media_gid") for m in (live.get("media") or [])
-            ]
-            current_file_gids = [g for g in current_file_gids if g]
+            current_file_gids = _snapshot_file_gids(live)
+            # Live images that are not part of the target snapshot. CDN fallback must
+            # not select one of these when the historical file id is missing.
+            blocked_live_gids = set(current_file_gids) - set(target_file_gids)
 
             self._set_stage(op, "ATTACHING_TARGET_SET")
             # Attach all target files (Shopify ignores already-associated)
@@ -785,11 +792,20 @@ class ProductRollbackService:
             self._set_stage(op, "RESTORING_ALT_TEXT")
             for media in target_snap.get("media") or []:
                 fg = media.get("file_gid") or media.get("media_gid")
-                if fg:
-                    try:
-                        self.client.update_file_alt_text(file_gid=fg, alt=media.get("alt_text"))
-                    except ShopifyGraphQLError:
-                        logger.warning("Alt restore failed | file=%s", fg)
+                if not fg:
+                    continue
+                if self._file_referenced_by_other_product(fg, product.id):
+                    logger.info(
+                        "Skip alt restore on shared Shopify file | op=%s product=%s file=%s",
+                        op.id,
+                        op.shopify_product_gid,
+                        fg,
+                    )
+                    continue
+                try:
+                    self.client.update_file_alt_text(file_gid=fg, alt=media.get("alt_text"))
+                except ShopifyGraphQLError:
+                    logger.warning("Alt restore failed | file=%s", fg)
 
             mid_raw = self.client.get_product_media_snapshot(op.shopify_product_gid)
             mid = normalize_publish_snapshot(mid_raw or {})
@@ -803,13 +819,19 @@ class ProductRollbackService:
                 if not variant_gid or not source:
                     continue
                 live_media = file_to_live.get(source) or _resolve_live_media_id(
-                    file_to_live, {"media_gid": source, "file_gid": source, "cdn_url": None}
+                    file_to_live,
+                    {"media_gid": source, "file_gid": source, "cdn_url": None},
+                    blocked_live_gids=blocked_live_gids,
                 )
-                # Prefer CDN match from target media row when GID rematerialized
+                # Prefer the target row's own file identity when the GID rematerialized.
                 if not live_media:
                     for tm in target_snap.get("media") or []:
                         if (tm.get("media_gid") or tm.get("file_gid")) == source:
-                            live_media = _resolve_live_media_id(file_to_live, tm)
+                            live_media = _resolve_live_media_id(
+                                file_to_live,
+                                tm,
+                                blocked_live_gids=blocked_live_gids,
+                            )
                             break
                 if live_media:
                     variant_inputs.append({"id": variant_gid, "mediaId": live_media})
@@ -819,11 +841,11 @@ class ProductRollbackService:
                 )
 
             self._set_stage(op, "REORDERING_TARGET_SET")
-            ordered_ids = []
-            for media in sorted(target_snap.get("media") or [], key=lambda x: x.get("position") or 0):
-                mid = _resolve_live_media_id(file_to_live, media)
-                if mid and mid not in ordered_ids:
-                    ordered_ids.append(mid)
+            ordered_ids = _ordered_restore_ids(
+                target_snap,
+                file_to_live,
+                blocked_live_gids=blocked_live_gids,
+            )
             if ordered_ids:
                 moves = [{"id": mid, "newPosition": str(idx)} for idx, mid in enumerate(ordered_ids)]
                 job = self.client.reorder_product_media(product_gid=op.shopify_product_gid, moves=moves)
@@ -853,11 +875,11 @@ class ProductRollbackService:
             final_raw = self.client.get_product_media_snapshot(op.shopify_product_gid)
             final_mid = normalize_publish_snapshot(final_raw or {})
             file_to_live = _map_file_to_media(final_mid)
-            ordered_ids = []
-            for media in sorted(target_snap.get("media") or [], key=lambda x: x.get("position") or 0):
-                mid = _resolve_live_media_id(file_to_live, media)
-                if mid and mid not in ordered_ids:
-                    ordered_ids.append(mid)
+            ordered_ids = _ordered_restore_ids(
+                target_snap,
+                file_to_live,
+                blocked_live_gids=blocked_live_gids,
+            )
             if ordered_ids:
                 moves = [{"id": mid, "newPosition": str(idx)} for idx, mid in enumerate(ordered_ids)]
                 job = self.client.reorder_product_media(product_gid=op.shopify_product_gid, moves=moves)
@@ -1108,6 +1130,20 @@ class ProductRollbackService:
             code = getattr(restore_exc, "code", "ROLLBACK_RESTORE_FAILED")
             return self._fail_restore(op, code, str(restore_exc))
 
+    def _file_referenced_by_other_product(self, file_gid: str, product_id: UUID) -> bool:
+        """True when another product in this shop still uses the same Shopify file."""
+        other = (
+            self.db.query(ProductMedia.id)
+            .filter(
+                ProductMedia.shop_id == self.shop.id,
+                ProductMedia.product_id != product_id,
+                ProductMedia.is_active.is_(True),
+                (ProductMedia.shopify_file_gid == file_gid) | (ProductMedia.shopify_media_gid == file_gid),
+            )
+            .first()
+        )
+        return other is not None
+
     def _advance_processing_baseline_after_rollback(
         self,
         product: Product,
@@ -1197,16 +1233,89 @@ def _map_file_to_media(snapshot: dict[str, Any]) -> dict[str, str]:
     return mapping
 
 
+def _snapshot_file_gids(snapshot: dict[str, Any]) -> list[str]:
+    gids: list[str] = []
+    for media in snapshot.get("media") or []:
+        if not isinstance(media, dict):
+            continue
+        gid = media.get("file_gid") or media.get("media_gid")
+        if gid and gid not in gids:
+            gids.append(gid)
+    return gids
+
+
+def _ordered_restore_ids(
+    target_snap: dict[str, Any],
+    file_to_live: dict[str, str],
+    *,
+    blocked_live_gids: set[str] | None = None,
+) -> list[str]:
+    """Resolve target rows to live MediaImage GIDs in historical position order.
+
+    Position orders rows that were already identified. It is not an identity.
+    """
+    ordered_ids: list[str] = []
+    for media in sorted(target_snap.get("media") or [], key=lambda x: x.get("position") or 0):
+        if not isinstance(media, dict):
+            continue
+        mid = _resolve_live_media_id(
+            file_to_live,
+            media,
+            blocked_live_gids=blocked_live_gids,
+        )
+        if mid and mid not in ordered_ids:
+            ordered_ids.append(mid)
+        elif media.get("media_gid") or media.get("file_gid"):
+            logger.warning(
+                "Rollback could not resolve historical media onto live product | "
+                "media_gid=%s file_gid=%s position=%s",
+                media.get("media_gid"),
+                media.get("file_gid"),
+                media.get("position"),
+            )
+    return ordered_ids
+
+
 def _resolve_live_media_id(
     file_to_live: dict[str, str],
     media: dict[str, Any],
+    *,
+    blocked_live_gids: set[str] | None = None,
 ) -> str | None:
-    key = media.get("file_gid") or media.get("media_gid")
-    if key and key in file_to_live:
-        return file_to_live[key]
+    """Map one historical snapshot row to the live MediaImage GID.
+
+    Exact media/file GID wins. A CDN match is only a rematerialized copy of the
+    same file. It must not select an image that is being replaced (same gallery
+    slot, different file).
+    """
+    for key in (media.get("media_gid"), media.get("file_gid")):
+        if key and key in file_to_live:
+            return file_to_live[key]
+    cdn = _cdn_identity(media.get("cdn_url"))
+    cdn_key = f"cdn:{cdn}" if cdn else None
+    if cdn_key and cdn_key in file_to_live:
+        resolved = file_to_live[cdn_key]
+        target_gid = media.get("media_gid") or media.get("file_gid")
+        if (
+            blocked_live_gids
+            and resolved in blocked_live_gids
+            and target_gid
+            and target_gid not in file_to_live
+        ):
+            logger.warning(
+                "Rejected CDN fallback onto an image outside the target snapshot | "
+                "target=%s live=%s",
+                target_gid,
+                resolved,
+            )
+            return None
+        return resolved
     ident = _media_identity(media)
     if ident and ident in file_to_live:
-        return file_to_live[ident]
+        resolved = file_to_live[ident]
+        if blocked_live_gids and resolved in blocked_live_gids:
+            return None
+        return resolved
     return None
 
 

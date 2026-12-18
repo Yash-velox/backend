@@ -110,6 +110,114 @@ def test_record_publish_creates_original_and_published(db_session, shop, tmp_pat
     assert len((versions[1].items_json or {}).get("media") or []) == 1
 
 
+def test_generated_cdn_is_not_shown_for_the_source_media_gid():
+    from app.api.versions import _cdn_lookup_from_linked
+
+    lookup = _cdn_lookup_from_linked(
+        [
+            {
+                "versionType": "GENERATED",
+                "isOriginal": False,
+                "shopifyFileGid": "gid://shopify/MediaImage/gen",
+                "shopifyMediaGid": "gid://shopify/MediaImage/gen",
+                "sourceMediaGid": "gid://shopify/MediaImage/v1",
+                "shopifyCdnUrl": "https://cdn.shopify.com/generated.png",
+            }
+        ]
+    )
+    assert lookup["gid://shopify/MediaImage/gen"] == "https://cdn.shopify.com/generated.png"
+    assert "gid://shopify/MediaImage/v1" not in lookup
+
+
+def test_later_publish_preserves_new_pre_publish_gallery_without_changing_v1(db_session, shop):
+    from types import SimpleNamespace
+
+    catalog = _seed_catalog_product(db_session, shop)
+    svc = MediaVersionsService(db_session, shop)
+    v1_snap = {
+        "product_gid": catalog.shopify_product_gid,
+        "featured_media_gid": "gid://shopify/MediaImage/v1",
+        "media": [_media("gid://shopify/MediaImage/v1", 0, featured=True)],
+        "variants": [],
+    }
+    v2_snap = {
+        "product_gid": catalog.shopify_product_gid,
+        "featured_media_gid": "gid://shopify/MediaImage/v2",
+        "media": [_media("gid://shopify/MediaImage/v2", 0, featured=True)],
+        "variants": [],
+    }
+    source_snap = {
+        "product_gid": catalog.shopify_product_gid,
+        "featured_media_gid": "gid://shopify/MediaImage/source",
+        "media": [_media("gid://shopify/MediaImage/source", 0, featured=True)],
+        "variants": [],
+    }
+    v3_snap = {
+        "product_gid": catalog.shopify_product_gid,
+        "featured_media_gid": "gid://shopify/MediaImage/v3",
+        "media": [_media("gid://shopify/MediaImage/v3", 0, featured=True)],
+        "variants": [],
+    }
+    batch_product = SimpleNamespace(
+        product_id=catalog.id,
+        shopify_product_gid=catalog.shopify_product_gid,
+        batch_id=None,
+        prompt_snapshot_json=None,
+    )
+    svc.record_publish_success(
+        batch_product=batch_product,
+        publish_op=SimpleNamespace(id=None),
+        pre_publish_snapshot=v1_snap,
+        final_snapshot=v2_snap,
+    )
+    db_session.commit()
+    svc.record_publish_success(
+        batch_product=batch_product,
+        publish_op=SimpleNamespace(id=None),
+        pre_publish_snapshot=source_snap,
+        final_snapshot=v3_snap,
+    )
+    db_session.commit()
+    versions = (
+        db_session.query(ProductMediaVersion)
+        .filter(ProductMediaVersion.product_id == catalog.id)
+        .order_by(ProductMediaVersion.version_number.asc())
+        .all()
+    )
+    assert [v.version_number for v in versions] == [1, 2, 3, 4]
+    assert versions[0].items_json["media"][0]["media_gid"] == "gid://shopify/MediaImage/v1"
+    assert versions[2].items_json["media"][0]["media_gid"] == "gid://shopify/MediaImage/source"
+    assert versions[2].is_active is False
+    assert versions[3].is_active is True
+    assert versions[3].items_json["media"][0]["media_gid"] == "gid://shopify/MediaImage/v3"
+
+    before = versions[0].items_json
+    v4_snap = {
+        "product_gid": catalog.shopify_product_gid,
+        "featured_media_gid": "gid://shopify/MediaImage/v4",
+        "media": [_media("gid://shopify/MediaImage/v4", 0, featured=True)],
+        "variants": [],
+    }
+    svc.record_publish_success(
+        batch_product=batch_product,
+        publish_op=SimpleNamespace(id=None),
+        pre_publish_snapshot=source_snap,
+        final_snapshot=v4_snap,
+    )
+    db_session.commit()
+    db_session.refresh(versions[0])
+    assert versions[0].items_json == before
+    again = (
+        db_session.query(ProductMediaVersion)
+        .filter(ProductMediaVersion.product_id == catalog.id)
+        .order_by(ProductMediaVersion.version_number.asc())
+        .all()
+    )
+    # The source gallery was already stored, so only the new published version is added.
+    assert [row.version_number for row in again] == [1, 2, 3, 4, 5]
+    assert sum(1 for row in again if row.items_json["media"][0]["media_gid"] == "gid://shopify/MediaImage/source") == 1
+
+
 def test_one_active_version_invariant(db_session, shop):
     catalog = _seed_catalog_product(db_session, shop)
     svc = MediaVersionsService(db_session, shop)

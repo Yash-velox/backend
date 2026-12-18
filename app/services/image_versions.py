@@ -145,12 +145,37 @@ class ImageVersionsService:
                 .order_by(ImageVersion.version_number.asc())
                 .first()
             )
+        if existing is not None and not existing.is_original:
+            # Catalog sync sees the published MediaImage as current product media.
+            # That file already belongs to a GENERATED version. Do not retarget
+            # its source id or CDN onto the new gallery slot.
+            logger.info(
+                "Catalog sync left generated image version unchanged | product=%s file=%s version=%s",
+                media.product_id,
+                media.shopify_file_gid,
+                existing.id,
+            )
+            return existing
+        if (
+            existing is not None
+            and existing.source_media_gid
+            and media.shopify_media_gid
+            and existing.source_media_gid != media.shopify_media_gid
+        ):
+            logger.warning(
+                "Catalog sync refused to retarget original image version | version=%s from=%s to=%s",
+                existing.id,
+                existing.source_media_gid,
+                media.shopify_media_gid,
+            )
+            return existing
         if existing:
             # Refresh mutable catalog metadata without creating duplicates.
             existing.product_id = media.product_id
-            existing.source_media_gid = media.shopify_media_gid or existing.source_media_gid
+            if not existing.source_media_gid and media.shopify_media_gid:
+                existing.source_media_gid = media.shopify_media_gid
             existing.shopify_file_gid = media.shopify_file_gid or existing.shopify_file_gid
-            existing.shopify_media_gid = media.shopify_media_gid
+            existing.shopify_media_gid = media.shopify_media_gid or existing.shopify_media_gid
             existing.shopify_cdn_url = media.cdn_url or existing.shopify_cdn_url
             existing.original_filename = media.original_filename or existing.original_filename
             existing.mime_type = media.mime_type or existing.mime_type

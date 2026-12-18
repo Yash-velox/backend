@@ -963,3 +963,310 @@ def test_new_image_after_rollback_baseline_still_converts(db_session, shop):
     db_session.refresh(item)
     assert item.status == SecondaryQueueStatus.CONVERTED
 
+
+def _version_snap(product_gid: str, *rows: dict) -> dict:
+    featured = next((row["media_gid"] for row in rows if row.get("is_primary")), rows[0]["media_gid"])
+    return {
+        "product_gid": product_gid,
+        "featured_media_gid": featured,
+        "media": list(rows),
+        "variants": [],
+    }
+
+
+def _row(gid: str, position: int, cdn: str) -> dict:
+    return {
+        "media_gid": gid,
+        "file_gid": gid,
+        "position": position,
+        "alt_text": "",
+        "cdn_url": cdn,
+        "filename": cdn.rsplit("/", 1)[-1],
+        "is_primary": position == 0,
+    }
+
+
+def _live_product(product_gid: str, rows: list[dict]) -> dict:
+    nodes = [
+        {
+            "id": row["media_gid"],
+            "mediaContentType": "IMAGE",
+            "alt": row.get("alt_text") or "",
+            "image": {"url": row["cdn_url"], "width": 10, "height": 10},
+        }
+        for row in rows
+    ]
+    featured = rows[0]["media_gid"] if rows else None
+    return {
+        "id": product_gid,
+        "updatedAt": "2026-12-07T00:00:00Z",
+        "featuredMedia": {"id": featured},
+        "media": {"nodes": nodes},
+        "variants": {"nodes": []},
+    }
+
+
+def _ready_files(rows: list[dict]) -> list[dict]:
+    return [
+        {
+            "id": row["media_gid"],
+            "fileStatus": "READY",
+            "image": {"url": row["cdn_url"], "width": 10, "height": 10},
+        }
+        for row in rows
+    ]
+
+
+def _seed_three_position_zero_versions(db, shop):
+    """Three historical images that all occupy gallery position 0."""
+    product = Product(
+        shop_id=shop.id,
+        shopify_product_gid="gid://shopify/Product/st-jude",
+        title="St Jude",
+        handle="st-jude",
+        status="ACTIVE",
+    )
+    db.add(product)
+    db.flush()
+    svc = MediaVersionsService(db, shop)
+    v1_rows = [
+        _row("gid://shopify/MediaImage/v1", 0, "https://cdn.shopify.com/s/files/1/v1-primary.png"),
+        _row("gid://shopify/MediaImage/v1b", 1, "https://cdn.shopify.com/s/files/1/v1-secondary.png"),
+    ]
+    v2_rows = [_row("gid://shopify/MediaImage/v2", 0, "https://cdn.shopify.com/s/files/1/v2.png")]
+    v3_rows = [_row("gid://shopify/MediaImage/v3", 0, "https://cdn.shopify.com/s/files/1/v3.png")]
+    v1 = svc.create_version(
+        product=product,
+        snapshot=_version_snap(product.shopify_product_gid, *v1_rows),
+        version_type=MediaVersionType.ORIGINAL,
+        activate=False,
+        skip_duplicate_hash=False,
+    )
+    v2 = svc.create_version(
+        product=product,
+        snapshot=_version_snap(product.shopify_product_gid, *v2_rows),
+        version_type=MediaVersionType.PUBLISHED,
+        activate=False,
+        skip_duplicate_hash=False,
+    )
+    v3 = svc.create_version(
+        product=product,
+        snapshot=_version_snap(product.shopify_product_gid, *v3_rows),
+        version_type=MediaVersionType.PUBLISHED,
+        activate=True,
+        skip_duplicate_hash=False,
+    )
+    db.commit()
+    return product, v1, v2, v3, v1_rows, v2_rows, v3_rows
+
+
+def _rollback_client(live_sequence: list[dict], files: list[dict]) -> MagicMock:
+    client = MagicMock()
+    client.get_file_statuses.return_value = files
+    client.get_product_media_snapshot.side_effect = live_sequence
+    client.add_file_product_references.return_value = []
+    client.remove_file_product_references.return_value = []
+    client.update_file_alt_text.return_value = {}
+    client.associate_media_to_variants.return_value = []
+    client.reorder_product_media.return_value = {"id": "gid://shopify/Job/1", "done": True}
+    client.get_job_status.return_value = {"id": "gid://shopify/Job/1", "done": True}
+    return client
+
+
+def _run_rollback(db, shop, product, target, client):
+    svc = ProductRollbackService(db, shop, client=client)
+    queued = svc.enqueue(product_id=product.id, target_version_id=target.id, confirm=True)
+    return svc.run(UUID(queued["operationId"]))
+
+
+def test_rollback_v3_to_v1_restores_historical_images_not_position(db_session, shop):
+    product, v1, v2, v3, v1_rows, v2_rows, v3_rows = _seed_three_position_zero_versions(db_session, shop)
+    stored_v1 = list((v1.items_json or {})["media"])
+    stored_v2 = list((v2.items_json or {})["media"])
+    gid = product.shopify_product_gid
+    both = _live_product(gid, v3_rows + v1_rows)
+    restored = _live_product(gid, v1_rows)
+    client = _rollback_client(
+        [
+            _live_product(gid, v3_rows),
+            both,
+            both,
+            restored,
+            restored,
+        ],
+        _ready_files(v1_rows + v2_rows + v3_rows),
+    )
+    out = _run_rollback(db_session, shop, product, v1, client)
+    assert out.status == RollbackStatus.ROLLED_BACK
+    assert out.result_version_id == v1.id
+    attached = client.add_file_product_references.call_args.kwargs["file_gids"]
+    assert attached == ["gid://shopify/MediaImage/v1", "gid://shopify/MediaImage/v1b"]
+    assert "gid://shopify/MediaImage/v3" not in attached
+    detached = client.remove_file_product_references.call_args.kwargs["file_gids"]
+    assert detached == ["gid://shopify/MediaImage/v3"]
+    moves = client.reorder_product_media.call_args_list[0].kwargs["moves"]
+    assert [move["id"] for move in moves] == [
+        "gid://shopify/MediaImage/v1",
+        "gid://shopify/MediaImage/v1b",
+    ]
+    db_session.refresh(v1)
+    db_session.refresh(v2)
+    db_session.refresh(v3)
+    assert v1.is_active is True
+    assert v3.is_active is False
+    assert (v1.items_json or {})["media"] == stored_v1
+    assert (v2.items_json or {})["media"] == stored_v2
+
+
+def test_rollback_v3_to_v2_then_back_to_v1(db_session, shop):
+    product, v1, v2, _v3, v1_rows, v2_rows, v3_rows = _seed_three_position_zero_versions(db_session, shop)
+    gid = product.shopify_product_gid
+    client = _rollback_client(
+        [
+            _live_product(gid, v3_rows),
+            _live_product(gid, v3_rows + v2_rows),
+            _live_product(gid, v3_rows + v2_rows),
+            _live_product(gid, v2_rows),
+            _live_product(gid, v2_rows),
+        ],
+        _ready_files(v1_rows + v2_rows + v3_rows),
+    )
+    out = _run_rollback(db_session, shop, product, v2, client)
+    assert out.status == RollbackStatus.ROLLED_BACK
+    assert client.add_file_product_references.call_args.kwargs["file_gids"] == [
+        "gid://shopify/MediaImage/v2"
+    ]
+
+    client_back = _rollback_client(
+        [
+            _live_product(gid, v2_rows),
+            _live_product(gid, v2_rows + v1_rows),
+            _live_product(gid, v2_rows + v1_rows),
+            _live_product(gid, v1_rows),
+            _live_product(gid, v1_rows),
+        ],
+        _ready_files(v1_rows + v2_rows + v3_rows),
+    )
+    out_back = _run_rollback(db_session, shop, product, v1, client_back)
+    assert out_back.status == RollbackStatus.ROLLED_BACK
+    assert client_back.add_file_product_references.call_args.kwargs["file_gids"] == [
+        "gid://shopify/MediaImage/v1",
+        "gid://shopify/MediaImage/v1b",
+    ]
+    db_session.refresh(v1)
+    assert v1.is_active is True
+    assert (v1.items_json or {})["media"][0]["media_gid"] == "gid://shopify/MediaImage/v1"
+
+
+def test_rollback_does_not_rewrite_snapshot_when_shopify_cdn_changes(db_session, shop):
+    product, v1, _v2, _v3, v1_rows, _v2_rows, v3_rows = _seed_three_position_zero_versions(db_session, shop)
+    original_cdn = v1_rows[0]["cdn_url"]
+    gid = product.shopify_product_gid
+    files = _ready_files(v1_rows + v3_rows)
+    for node in files:
+        if node["id"] == "gid://shopify/MediaImage/v1":
+            node["image"]["url"] = "https://cdn.shopify.com/s/files/1/replaced-by-shopify.png?v=9"
+    client = _rollback_client(
+        [
+            _live_product(gid, v3_rows),
+            _live_product(gid, v3_rows + v1_rows),
+            _live_product(gid, v3_rows + v1_rows),
+            _live_product(gid, v1_rows),
+            _live_product(gid, v1_rows),
+        ],
+        files,
+    )
+    out = _run_rollback(db_session, shop, product, v1, client)
+    assert out.status == RollbackStatus.ROLLED_BACK
+    db_session.refresh(v1)
+    assert (v1.items_json or {})["media"][0]["cdn_url"] == original_cdn
+    assert (v1.items_json or {})["media"][0]["media_gid"] == "gid://shopify/MediaImage/v1"
+
+
+def test_resolve_rejects_position_zero_image_when_cdn_was_overwritten(db_session, shop):
+    from app.services.product_rollback import _map_file_to_media, _resolve_live_media_id
+    from app.services.publish_snapshot import normalize_publish_snapshot
+
+    live = normalize_publish_snapshot(
+        _live_product(
+            "gid://shopify/Product/1",
+            [_row("gid://shopify/MediaImage/v3", 0, "https://cdn.shopify.com/s/files/1/v3.png")],
+        )
+    )
+    file_to_live = _map_file_to_media(live)
+    # Historical v1 gid is absent. Its CDN was overwritten to the live v3 file.
+    resolved = _resolve_live_media_id(
+        file_to_live,
+        {
+            "media_gid": "gid://shopify/MediaImage/v1",
+            "file_gid": "gid://shopify/MediaImage/v1",
+            "position": 0,
+            "cdn_url": "https://cdn.shopify.com/s/files/1/v3.png",
+        },
+        blocked_live_gids={"gid://shopify/MediaImage/v3"},
+    )
+    assert resolved is None
+
+
+def test_rollback_failure_does_not_activate_target(db_session, shop):
+    from app.services.shopify_graphql import ShopifyGraphQLError
+
+    product, v1, _v2, v3, v1_rows, v2_rows, v3_rows = _seed_three_position_zero_versions(db_session, shop)
+    gid = product.shopify_product_gid
+    client = _rollback_client(
+        [_live_product(gid, v3_rows)],
+        _ready_files(v1_rows + v2_rows + v3_rows),
+    )
+    client.add_file_product_references.side_effect = ShopifyGraphQLError("attach failed", retryable=False)
+    out = _run_rollback(db_session, shop, product, v1, client)
+    assert out.status == RollbackStatus.ROLLBACK_FAILED
+    db_session.refresh(v1)
+    db_session.refresh(v3)
+    assert v3.is_active is True
+    assert v1.is_active is False
+
+
+def test_rollback_skips_alt_update_for_file_shared_with_another_product(db_session, shop):
+    from app.models import ProductMedia
+
+    product, v1, _v2, _v3, v1_rows, v2_rows, v3_rows = _seed_three_position_zero_versions(db_session, shop)
+    other = Product(
+        shop_id=shop.id,
+        shopify_product_gid="gid://shopify/Product/other",
+        title="Other",
+        handle="other",
+        status="ACTIVE",
+    )
+    db_session.add(other)
+    db_session.flush()
+    db_session.add(
+        ProductMedia(
+            shop_id=shop.id,
+            product_id=other.id,
+            shopify_media_gid="gid://shopify/MediaImage/v1",
+            shopify_file_gid="gid://shopify/MediaImage/v1",
+            cdn_url=v1_rows[0]["cdn_url"],
+            position=0,
+            is_primary=True,
+            is_active=True,
+            is_visible=True,
+        )
+    )
+    db_session.commit()
+    gid = product.shopify_product_gid
+    client = _rollback_client(
+        [
+            _live_product(gid, v3_rows),
+            _live_product(gid, v3_rows + v1_rows),
+            _live_product(gid, v3_rows + v1_rows),
+            _live_product(gid, v1_rows),
+            _live_product(gid, v1_rows),
+        ],
+        _ready_files(v1_rows + v2_rows + v3_rows),
+    )
+    out = _run_rollback(db_session, shop, product, v1, client)
+    assert out.status == RollbackStatus.ROLLED_BACK
+    updated = [call.kwargs["file_gid"] for call in client.update_file_alt_text.call_args_list]
+    assert "gid://shopify/MediaImage/v1" not in updated
+    assert "gid://shopify/MediaImage/v1b" in updated
+

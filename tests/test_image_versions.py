@@ -92,6 +92,46 @@ def test_original_registered_once_and_idempotent(db_session, shop):
     assert events == 1
 
 
+def test_catalog_sync_does_not_rewrite_generated_image_identity(db_session, shop):
+    product, media = _seed_catalog(db_session, shop)
+    svc = ImageVersionsService(db_session, shop)
+    svc.ensure_original_from_media(media)
+    generated = svc.create_generated_after_upload(
+        product_id=product.id,
+        source_media_gid=media.shopify_media_gid,
+        shopify_file_gid="gid://shopify/MediaImage/generated",
+        shopify_cdn_url="https://cdn.shopify.com/generated.png",
+        width=10,
+        height=10,
+        file_size_bytes=100,
+        checksum="abc",
+        upload_idempotency_key="upload:generated",
+    )
+    db_session.commit()
+    published_media = ProductMedia(
+        shop_id=shop.id,
+        product_id=product.id,
+        shopify_media_gid="gid://shopify/MediaImage/generated",
+        shopify_file_gid="gid://shopify/MediaImage/generated",
+        cdn_url="https://cdn.shopify.com/should-not-replace.png",
+        original_filename="should-not-replace.png",
+        position=0,
+        is_primary=True,
+        is_active=True,
+        is_visible=True,
+    )
+    db_session.add(published_media)
+    db_session.commit()
+
+    returned = svc.ensure_original_from_media(published_media, actor_type="catalog_sync")
+    db_session.refresh(generated)
+    assert returned.id == generated.id
+    assert generated.is_original is False
+    assert generated.source_media_gid == media.shopify_media_gid
+    assert generated.shopify_cdn_url == "https://cdn.shopify.com/generated.png"
+    assert generated.shopify_media_gid != "gid://shopify/MediaImage/generated"
+
+
 def test_backfill_originals_repeatable(db_session, shop):
     _seed_catalog(db_session, shop)
     first = backfill_originals_for_shop(db_session, shop)
